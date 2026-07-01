@@ -4,12 +4,11 @@ use {
         fee::FeeParameters,
         order_validation::PreOrderData,
     },
-    account_balances::{BalanceFetching, Query},
     alloy::primitives::{Address, U256, U512, ruint::UintTryFrom},
     anyhow::{Context, Result},
     chrono::{DateTime, Duration, Utc},
     database::quotes::{Quote as QuoteRow, QuoteKind},
-    futures::TryFutureExt,
+    futures::{StreamExt, TryFutureExt},
     gas_price_estimation::GasPriceEstimating,
     model::{
         interaction::InteractionData,
@@ -20,10 +19,9 @@ use {
     number::conversions::big_decimal_to_u256,
     price_estimation::{
         self,
-        Estimate,
         PriceEstimating,
         PriceEstimationError,
-        QuoteVerificationMode,
+        StreamingPriceEstimating,
         Verification,
         native::NativePriceEstimating,
         trade_finding::external::dto,
@@ -49,6 +47,7 @@ impl QuoteParameters {
     fn to_price_query(
         &self,
         default_quote_timeout: std::time::Duration,
+        max_quote_timeout: std::time::Duration,
     ) -> price_estimation::Query {
         let (kind, in_amount) = match self.side {
             OrderQuoteSide::Sell {
@@ -64,7 +63,7 @@ impl QuoteParameters {
         let timeout = self
             .timeout
             .unwrap_or(default_quote_timeout)
-            .min(default_quote_timeout);
+            .min(max_quote_timeout);
 
         price_estimation::Query {
             verification: self.verification.clone(),
@@ -149,7 +148,7 @@ impl Quote {
         self.buy_amount = U256::uint_try_from(
             self.data
                 .quoted_buy_amount
-                .widening_mul::<256, 4, 512, 8>(sell_amount)
+                .widening_mul::<_, _, 512, 8>(sell_amount)
                 / U512::from(self.data.quoted_sell_amount),
         )
         .unwrap_or(U256::MAX);
@@ -418,23 +417,25 @@ pub struct OrderQuoter {
     storage: Arc<dyn QuoteStoring>,
     now: Arc<dyn Now>,
     validity: Validity,
-    balance_fetcher: Arc<dyn BalanceFetching>,
-    quote_verification: QuoteVerificationMode,
     default_quote_timeout: std::time::Duration,
+    max_quote_timeout: std::time::Duration,
+    streaming_price_estimator: Option<Arc<dyn StreamingPriceEstimating>>,
 }
 
 impl OrderQuoter {
-    #[expect(clippy::too_many_arguments)]
     pub fn new(
         price_estimator: Arc<dyn PriceEstimating>,
         native_price_estimator: Arc<dyn NativePriceEstimating>,
         gas_estimator: Arc<dyn GasPriceEstimating>,
         storage: Arc<dyn QuoteStoring>,
         validity: Validity,
-        balance_fetcher: Arc<dyn BalanceFetching>,
-        quote_verification: QuoteVerificationMode,
         default_quote_timeout: std::time::Duration,
+        max_quote_timeout: std::time::Duration,
     ) -> Self {
+        assert!(
+            max_quote_timeout >= default_quote_timeout,
+            "max-quote-timeout needs to be greater or equal quote-timeout"
+        );
         Self {
             price_estimator,
             native_price_estimator,
@@ -442,10 +443,18 @@ impl OrderQuoter {
             storage,
             now: Arc::new(Utc::now),
             validity,
-            balance_fetcher,
-            quote_verification,
             default_quote_timeout,
+            max_quote_timeout,
+            streaming_price_estimator: None,
         }
+    }
+
+    pub fn with_streaming_estimator(
+        mut self,
+        estimator: Arc<dyn StreamingPriceEstimating>,
+    ) -> Self {
+        self.streaming_price_estimator = Some(estimator);
+        self
     }
 
     async fn compute_quote_data(
@@ -463,7 +472,8 @@ impl OrderQuoter {
             _ => self.now.now() + self.validity.standard_quote,
         };
 
-        let trade_query = Arc::new(parameters.to_price_query(self.default_quote_timeout));
+        let trade_query =
+            Arc::new(parameters.to_price_query(self.default_quote_timeout, self.max_quote_timeout));
         let (effective_gas_price, trade_estimate, sell_token_price, _) = futures::try_join!(
             self.gas_estimator
                 .effective_gas_price()
@@ -485,105 +495,15 @@ impl OrderQuoter {
                 .map_err(|err| (EstimatorKind::NativeBuy, err).into()),
         )?;
 
-        let (quoted_sell_amount, quoted_buy_amount) = match &parameters.side {
-            OrderQuoteSide::Sell {
-                sell_amount: SellAmount::BeforeFee { value: sell_amount },
-            }
-            | OrderQuoteSide::Sell {
-                sell_amount: SellAmount::AfterFee { value: sell_amount },
-            } => (sell_amount.get(), trade_estimate.out_amount),
-            OrderQuoteSide::Buy {
-                buy_amount_after_fee: buy_amount,
-            } => (trade_estimate.out_amount, buy_amount.get()),
-        };
-        let fee_parameters = FeeParameters {
-            gas_amount: trade_estimate.gas as _,
-            gas_price: effective_gas_price as f64,
+        let quote = assemble_quote_data(
+            parameters,
+            trade_estimate,
+            effective_gas_price,
             sell_token_price,
-        };
-
-        self.verify_quote(&trade_estimate, parameters, quoted_sell_amount)
-            .await?;
-
-        let quote_kind = quote_kind_from_signing_scheme(&parameters.signing_scheme);
-        let quote = QuoteData {
-            sell_token: parameters.sell_token,
-            buy_token: parameters.buy_token,
-            quoted_sell_amount,
-            quoted_buy_amount,
-            fee_parameters,
-            kind: trade_query.kind,
             expiration,
-            quote_kind,
-            solver: trade_estimate.solver,
-            verified: trade_estimate.verified,
-            metadata: QuoteMetadataV1 {
-                interactions: trade_estimate.execution.interactions,
-                pre_interactions: trade_estimate.execution.pre_interactions,
-                jit_orders: trade_estimate.execution.jit_orders,
-            }
-            .into(),
-        };
+        );
 
         Ok(quote)
-    }
-
-    /// Makes sure a quote was verified according to the configured rule.
-    async fn verify_quote(
-        &self,
-        estimate: &Estimate,
-        parameters: &QuoteParameters,
-        sell_amount: U256,
-    ) -> Result<(), CalculateQuoteError> {
-        if estimate.verified
-            || !matches!(
-                self.quote_verification,
-                QuoteVerificationMode::EnforceWhenPossible
-            )
-        {
-            // verification was successful or not strictly required
-            return Ok(());
-        }
-
-        let balance = match self
-            .get_balance(&parameters.verification, parameters.sell_token)
-            .await
-        {
-            Ok(balance) => balance,
-            Err(err) => {
-                tracing::warn!(?err, "could not fetch balance for verification");
-                return Err(CalculateQuoteError::QuoteNotVerified);
-            }
-        };
-
-        if balance >= sell_amount {
-            // Quote could not be verified although user has the required balance.
-            // This likely indicates a weird token that solvers are not able to handle.
-            return Err(CalculateQuoteError::QuoteNotVerified);
-        }
-
-        Ok(())
-    }
-
-    async fn get_balance(&self, verification: &Verification, token: Address) -> Result<U256> {
-        let query = Query {
-            owner: verification.from,
-            token,
-            source: verification.sell_token_source,
-            interactions: verification
-                .pre_interactions
-                .iter()
-                .map(|i| InteractionData {
-                    target: i.target,
-                    value: i.value,
-                    call_data: i.data.clone(),
-                })
-                .collect(),
-            // quote verification already tries to auto-fake missing balances
-            balance_override: None,
-        };
-        let mut balances = self.balance_fetcher.get_balances(&[query]).await;
-        balances.pop().context("missing balance result")?
     }
 }
 
@@ -685,6 +605,111 @@ impl OrderQuoting for OrderQuoter {
     }
 }
 
+#[async_trait::async_trait]
+pub trait StreamingQuoting: Send + Sync {
+    /// Fetches gas and native prices once, then yields one `Quote` per solver
+    /// result as it arrives. Stores nothing.
+    async fn calculate_quote_stream(
+        &self,
+        parameters: QuoteParameters,
+    ) -> Result<
+        futures::stream::BoxStream<'static, Result<Quote, CalculateQuoteError>>,
+        CalculateQuoteError,
+    >;
+}
+
+#[async_trait::async_trait]
+impl StreamingQuoting for OrderQuoter {
+    async fn calculate_quote_stream(
+        &self,
+        parameters: QuoteParameters,
+    ) -> Result<
+        futures::stream::BoxStream<'static, Result<Quote, CalculateQuoteError>>,
+        CalculateQuoteError,
+    > {
+        let estimator = self.streaming_price_estimator.clone().ok_or_else(|| {
+            CalculateQuoteError::Other(anyhow::anyhow!("streaming estimator not configured"))
+        })?;
+
+        let trade_query =
+            Arc::new(parameters.to_price_query(self.default_quote_timeout, self.max_quote_timeout));
+
+        let (effective_gas_price, sell_token_price, _buy_token_price) = futures::try_join!(
+            self.gas_estimator
+                .effective_gas_price()
+                .map_err(|err| CalculateQuoteError::from((
+                    EstimatorKind::Gas,
+                    PriceEstimationError::ProtocolInternal(err)
+                ))),
+            self.native_price_estimator
+                .estimate_native_price(parameters.sell_token, trade_query.timeout)
+                .map_err(|err| CalculateQuoteError::from((EstimatorKind::NativeSell, err))),
+            // We don't care about the native price of the buy_token for the quote but we need it
+            // when we build the auction. To prevent creating orders which we can't settle later on
+            // we make the native buy_token price a requirement here as well.
+            self.native_price_estimator
+                .estimate_native_price(parameters.buy_token, trade_query.timeout)
+                .map_err(|err| CalculateQuoteError::from((EstimatorKind::NativeBuy, err))),
+        )?;
+
+        let expiration = match parameters.signing_scheme {
+            QuoteSigningScheme::Eip1271 {
+                onchain_order: true,
+                ..
+            } => self.now.now() + self.validity.eip1271_onchain_quote,
+            QuoteSigningScheme::PreSign {
+                onchain_order: true,
+            } => self.now.now() + self.validity.presign_onchain_quote,
+            _ => self.now.now() + self.validity.standard_quote,
+        };
+
+        let additional_cost = parameters.additional_cost();
+
+        let stream = async_stream::stream! {
+            let inner = estimator.estimate_stream(trade_query);
+            futures::pin_mut!(inner);
+            while let Some(result) = inner.next().await {
+                let estimate = match result {
+                    Ok(e) => e,
+                    Err(err) => {
+                        yield Err(CalculateQuoteError::from((EstimatorKind::Regular, err)));
+                        continue;
+                    }
+                };
+                // Drop estimates with zero gas or zero output to avoid emitting garbage quotes.
+                if estimate.gas == 0 || estimate.out_amount.is_zero() {
+                    continue;
+                }
+                let data = assemble_quote_data(
+                    &parameters,
+                    estimate,
+                    effective_gas_price,
+                    sell_token_price,
+                    expiration,
+                );
+                let mut quote =
+                    Quote::new(Default::default(), data).with_additional_cost(additional_cost);
+                if let OrderQuoteSide::Sell {
+                    sell_amount: SellAmount::BeforeFee { value },
+                } = &parameters.side
+                {
+                    let sell_amount = value.get().saturating_sub(quote.fee_amount);
+                    if sell_amount.is_zero() {
+                        yield Err(CalculateQuoteError::SellAmountDoesNotCoverFee {
+                            fee_amount: quote.fee_amount,
+                        });
+                        continue;
+                    }
+                    quote = quote.with_scaled_sell_amount(sell_amount);
+                }
+                yield Ok(quote);
+            }
+        };
+
+        Ok(stream.boxed())
+    }
+}
+
 impl From<&OrderQuoteRequest> for PreOrderData {
     fn from(quote_request: &OrderQuoteRequest) -> Self {
         let owner = quote_request.from;
@@ -717,6 +742,55 @@ pub fn quote_kind_from_signing_scheme(scheme: &QuoteSigningScheme) -> QuoteKind 
             onchain_order: true,
         } => QuoteKind::PreSignOnchainOrder,
         _ => QuoteKind::Standard,
+    }
+}
+
+/// Assembles a `QuoteData` from a completed price estimate and its inputs.
+///
+/// `expiration` must be computed by the caller (it depends on `&self` state in
+/// `OrderQuoter`).
+fn assemble_quote_data(
+    parameters: &QuoteParameters,
+    estimate: price_estimation::Estimate,
+    effective_gas_price: u128,
+    sell_token_price: f64,
+    expiration: DateTime<Utc>,
+) -> QuoteData {
+    let (quoted_sell_amount, quoted_buy_amount, kind) = match &parameters.side {
+        OrderQuoteSide::Sell {
+            sell_amount: SellAmount::BeforeFee { value: sell_amount },
+        }
+        | OrderQuoteSide::Sell {
+            sell_amount: SellAmount::AfterFee { value: sell_amount },
+        } => (sell_amount.get(), estimate.out_amount, OrderKind::Sell),
+        OrderQuoteSide::Buy {
+            buy_amount_after_fee: buy_amount,
+        } => (estimate.out_amount, buy_amount.get(), OrderKind::Buy),
+    };
+
+    let fee_parameters = FeeParameters {
+        gas_amount: estimate.gas as f64,
+        gas_price: effective_gas_price as f64,
+        sell_token_price,
+    };
+
+    QuoteData {
+        sell_token: parameters.sell_token,
+        buy_token: parameters.buy_token,
+        quoted_sell_amount,
+        quoted_buy_amount,
+        fee_parameters,
+        kind,
+        expiration,
+        quote_kind: quote_kind_from_signing_scheme(&parameters.signing_scheme),
+        solver: estimate.solver,
+        verified: estimate.verified,
+        metadata: QuoteMetadataV1 {
+            interactions: estimate.execution.interactions,
+            pre_interactions: estimate.execution.pre_interactions,
+            jit_orders: estimate.execution.jit_orders,
+        }
+        .into(),
     }
 }
 
@@ -786,12 +860,12 @@ pub struct QuoteMetadataV1 {
 mod tests {
     use {
         super::*,
-        Address,
-        U256 as AlloyU256,
-        account_balances::MockBalanceFetching,
-        alloy::eips::eip1559::Eip1559Estimation,
+        alloy::{
+            eips::eip1559::Eip1559Estimation,
+            primitives::{Address, U256 as AlloyU256},
+        },
         chrono::Utc,
-        futures::FutureExt,
+        futures::{FutureExt, StreamExt, stream},
         gas_price_estimation::FakeGasPriceEstimator,
         mockall::{Sequence, predicate::eq},
         model::time,
@@ -802,13 +876,6 @@ mod tests {
             native::MockNativePriceEstimating,
         },
     };
-
-    fn mock_balance_fetcher() -> Arc<dyn BalanceFetching> {
-        let mut mock = MockBalanceFetching::new();
-        mock.expect_get_balances()
-            .returning(|addresses| addresses.iter().map(|_| Ok(U256::MAX)).collect());
-        Arc::new(mock)
-    }
 
     #[test]
     fn pre_order_data_from_quote_request() {
@@ -879,7 +946,7 @@ mod tests {
             .returning(|_| {
                 async {
                     Ok(price_estimation::Estimate {
-                        out_amount: AlloyU256::from(42),
+                        out_amount: U256::from(42),
                         gas: 3,
                         solver: Address::repeat_byte(1),
                         verified: false,
@@ -936,9 +1003,9 @@ mod tests {
             storage: Arc::new(storage),
             now: Arc::new(now),
             validity: super::Validity::default(),
-            quote_verification: QuoteVerificationMode::Unverified,
-            balance_fetcher: mock_balance_fetcher(),
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            streaming_price_estimator: None,
         };
 
         let quote = quoter.calculate_quote(parameters).await.unwrap();
@@ -1019,7 +1086,7 @@ mod tests {
             .returning(|_| {
                 async {
                     Ok(price_estimation::Estimate {
-                        out_amount: AlloyU256::from(42),
+                        out_amount: U256::from(42),
                         gas: 3,
                         solver: Address::repeat_byte(1),
                         verified: false,
@@ -1076,9 +1143,9 @@ mod tests {
             storage: Arc::new(storage),
             now: Arc::new(now),
             validity: Validity::default(),
-            quote_verification: QuoteVerificationMode::Unverified,
-            balance_fetcher: mock_balance_fetcher(),
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            streaming_price_estimator: None,
         };
 
         let quote = quoter.calculate_quote(parameters).await.unwrap();
@@ -1154,7 +1221,7 @@ mod tests {
             .returning(|_| {
                 async {
                     Ok(price_estimation::Estimate {
-                        out_amount: AlloyU256::from(100),
+                        out_amount: U256::from(100),
                         gas: 3,
                         solver: Address::repeat_byte(1),
                         verified: false,
@@ -1211,9 +1278,9 @@ mod tests {
             storage: Arc::new(storage),
             now: Arc::new(now),
             validity: Validity::default(),
-            quote_verification: QuoteVerificationMode::Unverified,
-            balance_fetcher: mock_balance_fetcher(),
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            streaming_price_estimator: None,
         };
 
         let quote = quoter.calculate_quote(parameters).await.unwrap();
@@ -1274,7 +1341,7 @@ mod tests {
         price_estimator.expect_estimate().returning(|_| {
             async {
                 Ok(price_estimation::Estimate {
-                    out_amount: AlloyU256::from(100),
+                    out_amount: U256::from(100),
                     gas: 200,
                     solver: Address::repeat_byte(1),
                     verified: false,
@@ -1309,9 +1376,9 @@ mod tests {
             storage: Arc::new(MockQuoteStoring::new()),
             now: Arc::new(Utc::now),
             validity: Validity::default(),
-            quote_verification: QuoteVerificationMode::Unverified,
-            balance_fetcher: mock_balance_fetcher(),
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            streaming_price_estimator: None,
         };
 
         assert!(matches!(
@@ -1347,7 +1414,7 @@ mod tests {
         price_estimator.expect_estimate().returning(|_| {
             async {
                 Ok(price_estimation::Estimate {
-                    out_amount: AlloyU256::from(100),
+                    out_amount: U256::from(100),
                     gas: 200,
                     solver: Address::repeat_byte(1),
                     verified: false,
@@ -1382,9 +1449,9 @@ mod tests {
             storage: Arc::new(MockQuoteStoring::new()),
             now: Arc::new(Utc::now),
             validity: Validity::default(),
-            quote_verification: QuoteVerificationMode::Unverified,
-            balance_fetcher: mock_balance_fetcher(),
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            streaming_price_estimator: None,
         };
 
         assert!(matches!(
@@ -1443,9 +1510,9 @@ mod tests {
             storage: Arc::new(storage),
             now: Arc::new(now),
             validity: Validity::default(),
-            quote_verification: QuoteVerificationMode::Unverified,
-            balance_fetcher: mock_balance_fetcher(),
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            streaming_price_estimator: None,
         };
 
         assert_eq!(
@@ -1526,9 +1593,9 @@ mod tests {
             storage: Arc::new(storage),
             now: Arc::new(now),
             validity: Validity::default(),
-            quote_verification: QuoteVerificationMode::Unverified,
-            balance_fetcher: mock_balance_fetcher(),
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            streaming_price_estimator: None,
         };
 
         assert_eq!(
@@ -1611,9 +1678,9 @@ mod tests {
             storage: Arc::new(storage),
             now: Arc::new(now),
             validity: Validity::default(),
-            quote_verification: QuoteVerificationMode::Unverified,
-            balance_fetcher: mock_balance_fetcher(),
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            streaming_price_estimator: None,
         };
 
         assert_eq!(
@@ -1684,9 +1751,9 @@ mod tests {
             storage: Arc::new(storage),
             now: Arc::new(now),
             validity: Validity::default(),
-            quote_verification: QuoteVerificationMode::Unverified,
-            balance_fetcher: mock_balance_fetcher(),
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            streaming_price_estimator: None,
         };
 
         assert!(matches!(
@@ -1715,9 +1782,9 @@ mod tests {
             storage: Arc::new(storage),
             now: Arc::new(Utc::now),
             validity: Validity::default(),
-            quote_verification: QuoteVerificationMode::Unverified,
-            balance_fetcher: mock_balance_fetcher(),
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            streaming_price_estimator: None,
         };
 
         assert!(matches!(
@@ -1845,5 +1912,395 @@ mod tests {
                 assert_eq!(v1.jit_orders.len(), 2);
             }
         }
+    }
+
+    #[test]
+    fn assemble_quote_data_sell_order() {
+        let expiration = Utc::now() + chrono::Duration::seconds(60);
+        let parameters = QuoteParameters {
+            sell_token: Address::repeat_byte(1),
+            buy_token: Address::repeat_byte(2),
+            side: OrderQuoteSide::Sell {
+                sell_amount: SellAmount::AfterFee {
+                    value: NonZeroU256::try_from(100).unwrap(),
+                },
+            },
+            signing_scheme: QuoteSigningScheme::Eip712,
+            verification: Default::default(),
+            additional_gas: 0,
+            timeout: None,
+        };
+        let estimate = price_estimation::Estimate {
+            out_amount: AlloyU256::from(42),
+            gas: 3,
+            solver: Address::repeat_byte(7),
+            verified: true,
+            execution: Default::default(),
+        };
+
+        let data = assemble_quote_data(&parameters, estimate, 2, 0.5, expiration);
+
+        assert_eq!(data.sell_token, Address::repeat_byte(1));
+        assert_eq!(data.buy_token, Address::repeat_byte(2));
+        assert_eq!(data.quoted_sell_amount, AlloyU256::from(100));
+        assert_eq!(data.quoted_buy_amount, AlloyU256::from(42));
+        assert_eq!(data.kind, OrderKind::Sell);
+        assert_eq!(data.expiration, expiration);
+        assert_eq!(data.quote_kind, QuoteKind::Standard);
+        assert_eq!(data.solver, Address::repeat_byte(7));
+        assert!(data.verified);
+        assert_eq!(
+            data.fee_parameters,
+            FeeParameters {
+                gas_amount: 3.,
+                gas_price: 2.,
+                sell_token_price: 0.5,
+            }
+        );
+        assert_eq!(data.metadata, QuoteMetadata::default());
+    }
+
+    #[test]
+    fn assemble_quote_data_buy_order() {
+        // Buy orders flip the assignment: the estimate's out_amount is the
+        // quoted sell amount, and the requested buy amount is fixed.
+        let expiration = Utc::now() + chrono::Duration::seconds(60);
+        let parameters = QuoteParameters {
+            sell_token: Address::repeat_byte(1),
+            buy_token: Address::repeat_byte(2),
+            side: OrderQuoteSide::Buy {
+                buy_amount_after_fee: NonZeroU256::try_from(100).unwrap(),
+            },
+            signing_scheme: QuoteSigningScheme::Eip712,
+            verification: Default::default(),
+            additional_gas: 0,
+            timeout: None,
+        };
+        let estimate = price_estimation::Estimate {
+            out_amount: AlloyU256::from(42),
+            gas: 3,
+            solver: Address::repeat_byte(7),
+            verified: false,
+            execution: Default::default(),
+        };
+
+        let data = assemble_quote_data(&parameters, estimate, 2, 0.5, expiration);
+
+        assert_eq!(data.quoted_sell_amount, AlloyU256::from(42));
+        assert_eq!(data.quoted_buy_amount, AlloyU256::from(100));
+        assert_eq!(data.kind, OrderKind::Buy);
+        assert!(!data.verified);
+    }
+
+    // Helpers shared by the streaming tests below.
+    fn make_streaming_quoter(
+        streaming_estimator: price_estimation::MockStreamingPriceEstimating,
+        native_price_estimator: MockNativePriceEstimating,
+        gas_price: alloy::eips::eip1559::Eip1559Estimation,
+        now: chrono::DateTime<Utc>,
+    ) -> OrderQuoter {
+        OrderQuoter {
+            price_estimator: Arc::new(MockPriceEstimating::new()),
+            native_price_estimator: Arc::new(native_price_estimator),
+            gas_estimator: Arc::new(FakeGasPriceEstimator::new(gas_price)),
+            storage: Arc::new(MockQuoteStoring::new()),
+            now: Arc::new(now),
+            validity: Validity::default(),
+            default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            streaming_price_estimator: Some(Arc::new(streaming_estimator)),
+        }
+    }
+
+    fn default_streaming_params() -> QuoteParameters {
+        QuoteParameters {
+            sell_token: Address::repeat_byte(1),
+            buy_token: Address::repeat_byte(2),
+            side: OrderQuoteSide::Sell {
+                sell_amount: SellAmount::AfterFee {
+                    value: number::nonzero::NonZeroU256::try_from(1000).unwrap(),
+                },
+            },
+            signing_scheme: QuoteSigningScheme::Eip712,
+            verification: Default::default(),
+            additional_gas: 0,
+            timeout: None,
+        }
+    }
+
+    fn setup_native_price_mock(
+        native_price_estimator: &mut MockNativePriceEstimating,
+        sell_token: Address,
+        buy_token: Address,
+    ) {
+        native_price_estimator
+            .expect_estimate_native_price()
+            .withf(move |t, _| *t == sell_token)
+            .returning(|_, _| async { Ok(1.0) }.boxed());
+        native_price_estimator
+            .expect_estimate_native_price()
+            .withf(move |t, _| *t == buy_token)
+            .returning(|_, _| async { Ok(1.0) }.boxed());
+    }
+
+    #[tokio::test]
+    async fn streaming_two_good_estimates_yields_two_quotes() {
+        let params = default_streaming_params();
+        let gas_price = alloy::eips::eip1559::Eip1559Estimation {
+            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: 0,
+        };
+        let now = Utc::now();
+
+        let mut native_price_estimator = MockNativePriceEstimating::new();
+        setup_native_price_mock(
+            &mut native_price_estimator,
+            params.sell_token,
+            params.buy_token,
+        );
+
+        let mut streaming_estimator = price_estimation::MockStreamingPriceEstimating::new();
+        streaming_estimator.expect_estimate_stream().returning(|_| {
+            stream::iter([
+                Ok(price_estimation::Estimate {
+                    out_amount: AlloyU256::from(500),
+                    gas: 10,
+                    solver: Address::repeat_byte(1),
+                    verified: false,
+                    execution: Default::default(),
+                }),
+                Ok(price_estimation::Estimate {
+                    out_amount: AlloyU256::from(600),
+                    gas: 20,
+                    solver: Address::repeat_byte(2),
+                    verified: false,
+                    execution: Default::default(),
+                }),
+            ])
+            .boxed()
+        });
+
+        let quoter =
+            make_streaming_quoter(streaming_estimator, native_price_estimator, gas_price, now);
+        let mut stream = quoter
+            .calculate_quote_stream(params)
+            .await
+            .expect("stream setup must succeed");
+
+        let q1 = stream.next().await.expect("first quote").expect("ok");
+        let q2 = stream.next().await.expect("second quote").expect("ok");
+        assert!(stream.next().await.is_none());
+
+        assert_eq!(q1.id, None);
+        assert_eq!(q2.id, None);
+        assert_eq!(q1.data.quoted_buy_amount, AlloyU256::from(500));
+        assert_eq!(q2.data.quoted_buy_amount, AlloyU256::from(600));
+    }
+
+    #[tokio::test]
+    async fn streaming_drops_unusable_estimates() {
+        let params = default_streaming_params();
+        let gas_price = alloy::eips::eip1559::Eip1559Estimation {
+            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: 0,
+        };
+        let now = Utc::now();
+
+        let mut native_price_estimator = MockNativePriceEstimating::new();
+        setup_native_price_mock(
+            &mut native_price_estimator,
+            params.sell_token,
+            params.buy_token,
+        );
+
+        let mut streaming_estimator = price_estimation::MockStreamingPriceEstimating::new();
+        streaming_estimator.expect_estimate_stream().returning(|_| {
+            stream::iter([
+                Ok(price_estimation::Estimate {
+                    out_amount: AlloyU256::from(400),
+                    gas: 10,
+                    solver: Address::repeat_byte(1),
+                    verified: false,
+                    execution: Default::default(),
+                }),
+                // zero gas - must be dropped silently
+                Ok(price_estimation::Estimate {
+                    out_amount: AlloyU256::from(400),
+                    gas: 0,
+                    solver: Address::repeat_byte(2),
+                    verified: false,
+                    execution: Default::default(),
+                }),
+                // zero out_amount - must be dropped silently
+                Ok(price_estimation::Estimate {
+                    out_amount: AlloyU256::ZERO,
+                    gas: 10,
+                    solver: Address::repeat_byte(3),
+                    verified: false,
+                    execution: Default::default(),
+                }),
+            ])
+            .boxed()
+        });
+
+        let quoter =
+            make_streaming_quoter(streaming_estimator, native_price_estimator, gas_price, now);
+        let mut stream = quoter
+            .calculate_quote_stream(params)
+            .await
+            .expect("stream setup must succeed");
+
+        let q1 = stream.next().await.expect("first quote").expect("ok");
+        assert_eq!(q1.data.quoted_buy_amount, AlloyU256::from(400));
+        assert!(
+            stream.next().await.is_none(),
+            "estimates with zero gas or zero out_amount must be dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_returns_error_when_estimator_not_configured() {
+        let params = default_streaming_params();
+        let now = Utc::now();
+
+        // Build a quoter without calling with_streaming_estimator.
+        let quoter = OrderQuoter {
+            price_estimator: Arc::new(MockPriceEstimating::new()),
+            native_price_estimator: Arc::new(MockNativePriceEstimating::new()),
+            gas_estimator: Arc::new(FakeGasPriceEstimator::default()),
+            storage: Arc::new(MockQuoteStoring::new()),
+            now: Arc::new(now),
+            validity: Validity::default(),
+            default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
+            streaming_price_estimator: None,
+        };
+
+        let result = quoter.calculate_quote_stream(params).await;
+        assert!(
+            matches!(result, Err(CalculateQuoteError::Other(_))),
+            "expected Other error when streaming estimator not configured",
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_before_fee_scales_sell_and_buy_amounts() {
+        // sell_before_fee = 1000, gas = 10, gas_price = 1, sell_token_price = 1.0
+        // fee = ceil((10 * 1) / 1.0) = 10
+        // sell_amount = 1000 - 10 = 990
+        // buy_amount = 500 * 990 / 1000 = 495
+        let params = QuoteParameters {
+            sell_token: Address::repeat_byte(1),
+            buy_token: Address::repeat_byte(2),
+            side: OrderQuoteSide::Sell {
+                sell_amount: SellAmount::BeforeFee {
+                    value: number::nonzero::NonZeroU256::try_from(1000).unwrap(),
+                },
+            },
+            signing_scheme: QuoteSigningScheme::Eip712,
+            verification: Default::default(),
+            additional_gas: 0,
+            timeout: None,
+        };
+        let gas_price = alloy::eips::eip1559::Eip1559Estimation {
+            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: 0,
+        };
+        let now = Utc::now();
+
+        let mut native_price_estimator = MockNativePriceEstimating::new();
+        setup_native_price_mock(
+            &mut native_price_estimator,
+            params.sell_token,
+            params.buy_token,
+        );
+
+        let mut streaming_estimator = price_estimation::MockStreamingPriceEstimating::new();
+        streaming_estimator.expect_estimate_stream().returning(|_| {
+            stream::iter([Ok(price_estimation::Estimate {
+                out_amount: AlloyU256::from(500),
+                gas: 10,
+                solver: Address::repeat_byte(1),
+                verified: false,
+                execution: Default::default(),
+            })])
+            .boxed()
+        });
+
+        let quoter =
+            make_streaming_quoter(streaming_estimator, native_price_estimator, gas_price, now);
+        let mut s = quoter
+            .calculate_quote_stream(params)
+            .await
+            .expect("stream setup must succeed");
+
+        let q = s.next().await.expect("quote").expect("ok");
+        assert!(s.next().await.is_none());
+
+        assert_eq!(q.sell_amount, AlloyU256::from(990));
+        assert_eq!(q.buy_amount, AlloyU256::from(495));
+        assert_eq!(q.fee_amount, AlloyU256::from(10));
+    }
+
+    #[tokio::test]
+    async fn streaming_before_fee_errors_when_fee_exceeds_sell_amount() {
+        // sell_before_fee = 100, gas = 2000, gas_price = 1, sell_token_price = 1.0
+        // fee = ceil((2000 * 1) / 1.0) = 2000
+        // 100 - 2000 saturates to 0 -> SellAmountDoesNotCoverFee
+        let params = QuoteParameters {
+            sell_token: Address::repeat_byte(1),
+            buy_token: Address::repeat_byte(2),
+            side: OrderQuoteSide::Sell {
+                sell_amount: SellAmount::BeforeFee {
+                    value: number::nonzero::NonZeroU256::try_from(100).unwrap(),
+                },
+            },
+            signing_scheme: QuoteSigningScheme::Eip712,
+            verification: Default::default(),
+            additional_gas: 0,
+            timeout: None,
+        };
+        let gas_price = alloy::eips::eip1559::Eip1559Estimation {
+            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: 0,
+        };
+        let now = Utc::now();
+
+        let mut native_price_estimator = MockNativePriceEstimating::new();
+        setup_native_price_mock(
+            &mut native_price_estimator,
+            params.sell_token,
+            params.buy_token,
+        );
+
+        let mut streaming_estimator = price_estimation::MockStreamingPriceEstimating::new();
+        streaming_estimator.expect_estimate_stream().returning(|_| {
+            stream::iter([Ok(price_estimation::Estimate {
+                out_amount: AlloyU256::from(500),
+                gas: 2000,
+                solver: Address::repeat_byte(1),
+                verified: false,
+                execution: Default::default(),
+            })])
+            .boxed()
+        });
+
+        let quoter =
+            make_streaming_quoter(streaming_estimator, native_price_estimator, gas_price, now);
+        let mut s = quoter
+            .calculate_quote_stream(params)
+            .await
+            .expect("stream setup must succeed");
+
+        let err = s.next().await.expect("error item").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CalculateQuoteError::SellAmountDoesNotCoverFee { fee_amount }
+                    if fee_amount == U256::from(2000)
+            ),
+            "expected SellAmountDoesNotCoverFee, got {err:?}",
+        );
+        assert!(s.next().await.is_none());
     }
 }

@@ -4,7 +4,6 @@ use {
         domain::{
             competition::order::{SellTokenBalance, app_data::AppData},
             cow_amm,
-            eth,
             liquidity,
         },
         infra::{self, api::routes::solve::dto::SolveRequest, observe::metrics, tokens},
@@ -18,6 +17,7 @@ use {
     },
     balance_overrides::BalanceOverrideRequest,
     chrono::Utc,
+    eth_domain_types::{self as eth, Address, TokenAddress},
     futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered},
     itertools::Itertools,
     model::{
@@ -25,6 +25,7 @@ use {
         order::{OrderKind, SellTokenSource},
         signature::Signature,
     },
+    observe::tracing::lazy::Lazy,
     signature_validator::SignatureValidating,
     std::{
         collections::HashMap,
@@ -141,17 +142,17 @@ impl DataAggregator {
             eth.web3(),
             signature_validator::Contracts {
                 settlement: eth.contracts().settlement().clone(),
-                vault_relayer: eth.contracts().vault_relayer().0,
+                vault_relayer: *eth.contracts().vault_relayer(),
                 signatures: eth.contracts().signatures().clone(),
             },
-            eth.balance_overrider(),
+            eth.state_overrider(),
         );
 
         let cow_amm_helper_by_factory = eth
             .contracts()
             .cow_amm_helper_by_factory()
             .iter()
-            .map(|(factory, helper)| (factory.0, helper.0))
+            .map(|(factory, helper)| (Address::from(*factory), Address::from(*helper)))
             .collect();
         let cow_amm_cache =
             cow_amm::Cache::new(eth.web3().provider.clone(), cow_amm_helper_by_factory);
@@ -235,7 +236,11 @@ impl Utilities {
                 observe::metrics::metrics().on_auction_overhead_start("driver", "parse_dto");
             // deserialization takes tens of milliseconds so run it on a blocking task
             tokio::task::spawn_blocking(move || {
-                serde_json::from_slice(&solve_request).context("could not parse solve request")
+                serde_json::from_slice(&solve_request)
+                    .inspect_err(|err| {
+                        tracing::warn!(?err, "failed to parse /solve request body");
+                    })
+                    .context("could not parse solve request")
             })
             .await
             .context("failed to await blocking task")??
@@ -290,7 +295,7 @@ impl Utilities {
                 });
                 Query {
                     owner: trader.0,
-                    token: token.0.0,
+                    token: *token,
                     source: match source {
                         SellTokenBalance::Erc20 => SellTokenSource::Erc20,
                         SellTokenBalance::Internal => SellTokenSource::Internal,
@@ -436,7 +441,7 @@ impl Utilities {
                         .iter()
                         .map(|t| {
                             auction.tokens
-                                .get(&eth::TokenAddress(eth::ContractAddress(*t)))
+                                .get(&TokenAddress::from(*t))
                                 .and_then(|token| token.price)
                                 .map(|price| price.0.0)
                         })
@@ -459,28 +464,8 @@ impl Utilities {
         let orders: Vec<_> = results
             .into_iter()
             .filter_map(|(amm, result)| match result {
-                Ok(template) => Some(Order {
-                    uid: template.order.uid(&domain_separator, amm).0.into(),
-                    receiver: template.order.receiver,
-                    created: u32::try_from(Utc::now().timestamp())
-                        .unwrap_or(u32::MIN)
-                        .into(),
-                    valid_to: template.order.valid_to.into(),
-                    buy: eth::Asset {
-                        amount: template.order.buy_amount.into(),
-                        token: template.order.buy_token.into(),
-                    },
-                    sell: eth::Asset {
-                        amount: template.order.sell_amount.into(),
-                        token: template.order.sell_token.into(),
-                    },
-                    kind: order::Kind::Limit,
-                    side: template.order.kind.into(),
-                    app_data: order::app_data::AppDataHash(FixedBytes(template.order.app_data.0))
-                        .into(),
-                    buy_token_balance: template.order.buy_token_balance.into(),
-                    sell_token_balance: template.order.sell_token_balance.into(),
-                    partial: match template.order.partially_fillable {
+                Ok(template) => {
+                    let partial = match template.order.partially_fillable {
                         true => order::Partial::Yes {
                             available: match template.order.kind {
                                 OrderKind::Sell => order::TargetAmount(template.order.sell_amount),
@@ -488,18 +473,8 @@ impl Utilities {
                             },
                         },
                         false => order::Partial::No,
-                    },
-                    pre_interactions: template
-                        .pre_interactions
-                        .into_iter()
-                        .map(Into::into)
-                        .collect(),
-                    post_interactions: template
-                        .post_interactions
-                        .into_iter()
-                        .map(Into::into)
-                        .collect(),
-                    signature: match template.signature {
+                    };
+                    let signature = match template.signature {
                         Signature::Eip1271(bytes) => order::Signature {
                             scheme: order::signature::Scheme::Eip1271,
                             data: Bytes::from(bytes),
@@ -513,10 +488,48 @@ impl Utilities {
                             );
                             return None;
                         }
-                    },
-                    protocol_fees: vec![],
-                    quote: None,
-                }),
+                    };
+                    Some(Order {
+                        data: Arc::new(order::OrderData {
+                            uid: template.order.uid(&domain_separator, amm).0.into(),
+                            receiver: template.order.receiver,
+                            created: u32::try_from(Utc::now().timestamp())
+                                .unwrap_or(u32::MIN)
+                                .into(),
+                            valid_to: template.order.valid_to.into(),
+                            buy: eth::Asset {
+                                amount: template.order.buy_amount.into(),
+                                token: template.order.buy_token.into(),
+                            },
+                            sell: eth::Asset {
+                                amount: template.order.sell_amount.into(),
+                                token: template.order.sell_token.into(),
+                            },
+                            kind: order::Kind::Limit,
+                            side: template.order.kind.into(),
+                            buy_token_balance: template.order.buy_token_balance.into(),
+                            sell_token_balance: template.order.sell_token_balance.into(),
+                            pre_interactions: template
+                                .pre_interactions
+                                .into_iter()
+                                .map(Into::into)
+                                .collect(),
+                            post_interactions: template
+                                .post_interactions
+                                .into_iter()
+                                .map(Into::into)
+                                .collect(),
+                            signature,
+                            protocol_fees: vec![],
+                            quote: None,
+                        }),
+                        app_data: order::app_data::AppDataHash(FixedBytes(
+                            template.order.app_data.0,
+                        ))
+                        .into(),
+                        partial,
+                    })
+                }
                 Err(err) => {
                     tracing::warn!(?err, ?amm, "failed to generate template order for cow amm");
                     None
@@ -525,6 +538,8 @@ impl Utilities {
             .collect();
 
         if !orders.is_empty() {
+            tracing::trace!(?orders, "generated cow amm template orders (details)");
+            let orders = Lazy(|| orders.iter().map(|o| o.uid).collect_vec());
             tracing::debug!(?orders, "generated cow amm template orders");
         }
 

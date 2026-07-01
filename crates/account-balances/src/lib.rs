@@ -2,8 +2,8 @@ use {
     alloy_primitives::{Address, U256},
     alloy_rpc_types::state::StateOverride,
     alloy_sol_types::{SolCall, SolType, sol_data},
-    balance_overrides::{BalanceOverrideRequest, BalanceOverriding},
-    contracts::alloy::{GPv2Settlement, support::Balances},
+    balance_overrides::{BalanceOverrideRequest, StateOverriding},
+    contracts::{GPv2Settlement, support::Balances},
     ethrpc::{Web3, block_stream::CurrentBlockWatcher},
     model::{
         interaction::InteractionData,
@@ -42,7 +42,7 @@ impl Query {
 pub enum TransferSimulationError {
     InsufficientAllowance,
     InsufficientBalance,
-    TransferFailed,
+    TransferFailed(Vec<u8>),
     Other(anyhow::Error),
 }
 
@@ -70,6 +70,17 @@ pub trait BalanceFetching: Send + Sync {
         query: &Query,
         amount: U256,
     ) -> Result<(), TransferSimulationError>;
+
+    /// Returns the owner's current on-chain allowance available to the protocol
+    /// for the given sell token and source. This does **not** apply any order
+    /// pre-interactions or other actions that might affect the allowance at
+    /// settlement time.
+    async fn allowance(
+        &self,
+        owner: Address,
+        token: Address,
+        source: SellTokenSource,
+    ) -> anyhow::Result<U256>;
 }
 
 /// Create the default [`BalanceFetching`] instance.
@@ -93,8 +104,7 @@ pub struct BalanceSimulator {
     settlement: GPv2Settlement::Instance,
     balances: Balances::Instance,
     vault_relayer: Address,
-    vault: Address,
-    balance_overrider: Arc<dyn BalanceOverriding>,
+    balance_overrider: Arc<dyn StateOverriding>,
 }
 
 impl BalanceSimulator {
@@ -102,13 +112,11 @@ impl BalanceSimulator {
         settlement: GPv2Settlement::Instance,
         balances: Balances::Instance,
         vault_relayer: Address,
-        vault: Option<Address>,
-        balance_overrider: Arc<dyn BalanceOverriding>,
+        balance_overrider: Arc<dyn StateOverriding>,
     ) -> Self {
         Self {
             settlement,
             vault_relayer,
-            vault: vault.unwrap_or_default(),
             balances,
             balance_overrider,
         }
@@ -116,10 +124,6 @@ impl BalanceSimulator {
 
     pub fn vault_relayer(&self) -> Address {
         self.vault_relayer
-    }
-
-    pub fn vault(&self) -> Address {
-        self.vault
     }
 
     pub async fn simulate(
@@ -134,7 +138,7 @@ impl BalanceSimulator {
         let overrides: StateOverride = match balance_override {
             Some(overrides) => self
                 .balance_overrider
-                .state_override(overrides)
+                .balance_override(overrides)
                 .await
                 .into_iter()
                 .collect(),
@@ -151,7 +155,9 @@ impl BalanceSimulator {
             contracts: Balances::Balances::Contracts {
                 settlement: *self.settlement.address(),
                 vaultRelayer: self.vault_relayer,
-                vault: self.vault,
+                // The Balancer Vault is only used by the deprecated External/Internal
+                // sell-token sources, which are rejected at order creation.
+                vault: Address::ZERO,
             },
             trader: owner,
             token,
@@ -176,13 +182,14 @@ impl BalanceSimulator {
             .call()
             .await?;
 
-        let (token_balance, allowance, effective_balance, can_transfer) =
+        let (token_balance, allowance, effective_balance, can_transfer, transfer_revert_reason) =
             <(
                 sol_data::Uint<256>,
                 sol_data::Uint<256>,
                 sol_data::Uint<256>,
                 sol_data::Bool,
-            )>::abi_decode(&response.0)
+                sol_data::Bytes,
+            )>::abi_decode_params(&response.0)
             .map_err(|err| {
                 tracing::error!(?err, "failed to decode balance response");
                 alloy_contract::Error::AbiError(alloy_dyn_abi::Error::SolTypes(err))
@@ -193,6 +200,7 @@ impl BalanceSimulator {
             allowance: U256::from_le_slice(&allowance.as_le_bytes()),
             effective_balance: U256::from_le_slice(&effective_balance.as_le_bytes()),
             can_transfer,
+            transfer_revert_reason: transfer_revert_reason.to_vec(),
         };
 
         tracing::trace!(
@@ -214,6 +222,7 @@ pub struct Simulation {
     pub allowance: U256,
     pub effective_balance: U256,
     pub can_transfer: bool,
+    pub transfer_revert_reason: Vec<u8>,
 }
 
 #[derive(Debug)]

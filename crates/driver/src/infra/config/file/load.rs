@@ -1,6 +1,6 @@
 use {
     crate::{
-        domain::{competition::risk_detector, eth},
+        domain::competition::risk_detector,
         infra::{
             self,
             blockchain,
@@ -8,12 +8,12 @@ use {
             liquidity,
             mempool,
             notify,
-            simulator,
             solver::{self, Account, BadOrderDetection, SolutionMerging},
         },
     },
     alloy::signers::{aws::AwsSigner, local::PrivateKeySigner},
     chain::Chain,
+    eth_domain_types as eth,
     futures::future::join_all,
     number::conversions::big_decimal_to_big_rational,
     std::path::Path,
@@ -96,7 +96,7 @@ pub async fn load(chain: Chain, path: &Path) -> infra::Config {
                         .iter()
                         .map(|(token, supported)| {
                             (
-                                eth::TokenAddress(eth::ContractAddress(*token)),
+                                eth::TokenAddress::from(*token),
                                 match supported {
                                     true => risk_detector::Quality::Supported,
                                     false => risk_detector::Quality::Unsupported,
@@ -139,11 +139,13 @@ pub async fn load(chain: Chain, path: &Path) -> infra::Config {
                 submission_accounts: join_all(
                     solver_config
                         .submission_accounts
+                        .into_inner()
                         .into_iter()
                         .map(|acc| load_account(acc, config.chain_id)),
                 )
                 .await,
-                forwarder_contract: solver_config.forwarder_contract,
+                max_solutions_to_propose: solver_config.max_solutions_to_propose,
+                post_processing_concurrency_limit: solver_config.post_processing_concurrency_limit,
             }
         }))
         .await,
@@ -223,35 +225,32 @@ pub async fn load(chain: Chain, path: &Path) -> infra::Config {
                     file::UniswapV3Config::Preset {
                         preset,
                         max_pools_to_initialize,
-                        graph_url,
+                        indexer_config,
                         reinit_interval,
-                        max_pools_per_tick_query,
-                    } => liquidity::config::UniswapV3 {
-                        max_pools_to_initialize,
-                        reinit_interval,
-                        ..match preset {
+                    } => {
+                        let pool_source = uniswap_v3_pool_source(indexer_config);
+                        let preset_defaults = match preset {
                             file::UniswapV3Preset::UniswapV3 => {
-                                liquidity::config::UniswapV3::uniswap_v3(
-                                    &graph_url,
-                                    chain,
-                                    max_pools_per_tick_query,
-                                )
+                                liquidity::config::UniswapV3::uniswap_v3(pool_source, chain)
                             }
                         }
-                        .expect("no Uniswap V3 preset for current network")
-                    },
+                        .expect("no Uniswap V3 preset for current network");
+                        liquidity::config::UniswapV3 {
+                            max_pools_to_initialize,
+                            reinit_interval,
+                            ..preset_defaults
+                        }
+                    }
                     file::UniswapV3Config::Manual {
                         router,
                         max_pools_to_initialize,
-                        graph_url,
+                        indexer_config,
                         reinit_interval,
-                        max_pools_per_tick_query,
                     } => liquidity::config::UniswapV3 {
                         router: router.into(),
                         max_pools_to_initialize,
-                        graph_url,
+                        pool_source: uniswap_v3_pool_source(indexer_config),
                         reinit_interval,
-                        max_pools_per_tick_query,
                     },
                 })
                 .collect(),
@@ -343,24 +342,7 @@ pub async fn load(chain: Chain, path: &Path) -> infra::Config {
                 additional_tip_percentage: mempool.additional_tip_percentage,
             })
             .collect(),
-        simulator: match (config.tenderly, config.enso) {
-            (Some(config), None) => {
-                Some(simulator::Config::Tenderly(simulator::tenderly::Config {
-                    url: config.url,
-                    api_key: config.api_key,
-                    user: config.user,
-                    project: config.project,
-                    save: config.save,
-                    save_if_fails: config.save_if_fails,
-                }))
-            }
-            (None, Some(config)) => Some(simulator::Config::Enso(simulator::enso::Config {
-                url: config.url,
-                network_block_interval: config.network_block_interval,
-            })),
-            (None, None) => None,
-            (Some(_), Some(_)) => panic!("Cannot configure both Tenderly and Enso"),
-        },
+        simulator: config.simulator,
         contracts: blockchain::contracts::Addresses {
             settlement: config.contracts.gp_v2_settlement.map(Into::into),
             weth: config.contracts.weth.map(Into::into),
@@ -381,6 +363,32 @@ pub async fn load(chain: Chain, path: &Path) -> infra::Config {
         simulation_bad_token_max_age: config.simulation_bad_token_max_age,
         app_data_fetching: config.app_data_fetching,
         tx_gas_limit: config.tx_gas_limit,
+        http: config.http,
+    }
+}
+
+fn uniswap_v3_pool_source(
+    indexer_config: file::IndexerConfig,
+) -> liquidity::config::UniswapV3PoolSource {
+    match indexer_config {
+        file::IndexerConfig::Subgraph {
+            url,
+            max_pools_per_tick_query,
+        } => {
+            liquidity::config::UniswapV3PoolSource::Subgraph(liquidity::config::UniswapV3Subgraph {
+                url,
+                max_pools_per_tick_query,
+            })
+        }
+        file::IndexerConfig::PoolIndexer {
+            url,
+            wait_until_timeout,
+        } => liquidity::config::UniswapV3PoolSource::PoolIndexer(
+            liquidity::config::UniswapV3PoolIndexer {
+                url,
+                wait_until_timeout,
+            },
+        ),
     }
 }
 

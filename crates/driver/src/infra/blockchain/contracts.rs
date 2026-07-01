@@ -1,13 +1,7 @@
 use {
-    crate::domain::eth,
     chain::Chain,
-    contracts::alloy::{
-        BalancerV2Vault,
-        FlashLoanRouter,
-        GPv2Settlement,
-        WETH9,
-        support::Balances,
-    },
+    contracts::{FlashLoanRouter, GPv2Settlement, WETH9, support::Balances},
+    eth_domain_types as eth,
     ethrpc::Web3,
     std::collections::HashMap,
 };
@@ -16,8 +10,7 @@ use {
 pub struct Contracts {
     settlement: GPv2Settlement::Instance,
     vault_relayer: eth::ContractAddress,
-    vault: BalancerV2Vault::Instance,
-    signatures: contracts::alloy::support::Signatures::Instance,
+    signatures: contracts::support::Signatures::Instance,
     weth: WETH9::Instance,
 
     /// The domain separator for settlement contract used for signing orders.
@@ -60,8 +53,6 @@ impl Contracts {
             web3.provider.clone(),
         );
         let vault_relayer = settlement.vaultRelayer().call().await?;
-        let vault =
-            BalancerV2Vault::Instance::new(settlement.vault().call().await?, web3.provider.clone());
         let balance_helper = Balances::Instance::new(
             addresses
                 .balances
@@ -70,11 +61,11 @@ impl Contracts {
                 .unwrap(),
             web3.provider.clone(),
         );
-        let signatures = contracts::alloy::support::Signatures::Instance::new(
+        let signatures = contracts::support::Signatures::Instance::new(
             addresses
                 .signatures
                 .map(Into::into)
-                .or_else(|| contracts::alloy::support::Signatures::deployment_address(&chain.id()))
+                .or_else(|| contracts::support::Signatures::deployment_address(&chain.id()))
                 .unwrap(),
             web3.provider.clone(),
         );
@@ -100,13 +91,14 @@ impl Contracts {
         // TODO: use `address_for()` once contracts are deployed
         let flashloan_router = addresses
             .flashloan_router
-            .or_else(|| FlashLoanRouter::deployment_address(&chain.id()).map(eth::ContractAddress))
-            .map(|address| FlashLoanRouter::Instance::new(address.0, web3.provider.clone()));
+            .or_else(|| {
+                FlashLoanRouter::deployment_address(&chain.id()).map(eth::ContractAddress::from)
+            })
+            .map(|address| FlashLoanRouter::Instance::new(*address, web3.provider.clone()));
 
         Ok(Self {
             settlement,
             vault_relayer: vault_relayer.into(),
-            vault,
             signatures,
             weth,
             settlement_domain_separator,
@@ -121,7 +113,7 @@ impl Contracts {
         &self.settlement
     }
 
-    pub fn signatures(&self) -> &contracts::alloy::support::Signatures::Instance {
+    pub fn signatures(&self) -> &contracts::support::Signatures::Instance {
         &self.signatures
     }
 
@@ -129,15 +121,11 @@ impl Contracts {
         self.vault_relayer
     }
 
-    pub fn vault(&self) -> &BalancerV2Vault::Instance {
-        &self.vault
-    }
-
     pub fn weth(&self) -> &WETH9::Instance {
         &self.weth
     }
 
-    pub fn weth_address(&self) -> eth::WethAddress {
+    pub fn weth_address(&self) -> eth::WrappedNativeToken {
         (*self.weth.address()).into()
     }
 

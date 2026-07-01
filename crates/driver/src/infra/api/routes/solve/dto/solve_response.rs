@@ -1,15 +1,16 @@
 use {
     crate::{
-        domain::{competition, competition::order, eth},
+        domain::{competition, competition::order},
         infra::Solver,
     },
+    eth_domain_types as eth,
     serde::Serialize,
     serde_with::serde_as,
     std::collections::HashMap,
 };
 
 impl SolveResponse {
-    pub fn new(solved: Option<competition::Solved>, solver: &Solver) -> Self {
+    pub fn new(solved: Vec<competition::Solved>, solver: &Solver) -> Self {
         let solutions = solved
             .into_iter()
             .map(|solved| Solution::new(solved.id.get(), solved, solver))
@@ -75,6 +76,9 @@ pub struct Solution {
     score: eth::U256,
     #[serde_as(as = "HashMap<serde_ext::Hex, _>")]
     orders: HashMap<OrderId, TradedOrder>,
+    /// Deprecated: kept only for backward compatibility with autopilots
+    /// running the previous code during a rolling deploy. Will be removed in
+    /// a follow-up once the new autopilot is fully rolled out.
     #[serde_as(as = "HashMap<_, serde_ext::U256>")]
     clearing_prices: HashMap<eth::Address, eth::U256>,
 }

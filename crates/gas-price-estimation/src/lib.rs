@@ -7,20 +7,19 @@ pub mod priority;
 
 use {
     crate::{
-        configurable_alloy::{
-            ConfigurableGasPriceEstimator,
-            EstimatorConfig,
-            default_past_blocks,
-            default_reward_percentile,
-        },
+        configurable_alloy::ConfigurableGasPriceEstimator,
         eth_node::NodeGasPriceEstimator,
         priority::PriorityGasPriceEstimating,
     },
     alloy_eips::eip1559::{Eip1559Estimation, calc_effective_gas_price},
     alloy_provider::Provider,
     anyhow::Result,
-    ethrpc::Web3,
-    std::str::FromStr,
+    configs::gas_price_estimation::{
+        EstimatorConfig,
+        default_past_blocks,
+        default_reward_percentile,
+    },
+    ethrpc::{AlloyProvider, block_stream::CurrentBlockWatcher},
     tracing::instrument,
     url::Url,
 };
@@ -52,27 +51,14 @@ pub enum GasEstimatorType {
     Alloy,
 }
 
-impl FromStr for GasEstimatorType {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_ascii_lowercase().as_str() {
-            "web3" => Ok(GasEstimatorType::Web3),
-            "alloy" => Ok(GasEstimatorType::Alloy),
-            _ => Url::parse(s).map(GasEstimatorType::Driver).map_err(|e| {
-                format!("expected 'web3', 'alloy', or a valid driver URL; got {s:?}: {e}")
-            }),
-        }
-    }
-}
-
 #[instrument(skip_all)]
 pub async fn create_priority_estimator(
     http_client: reqwest::Client,
-    web3: &Web3,
+    provider: &AlloyProvider,
     estimator_types: &[GasEstimatorType],
+    current_block: &CurrentBlockWatcher,
 ) -> Result<impl GasPriceEstimating + use<>> {
-    let network_id = web3.provider.get_chain_id().await?.to_string();
+    let network_id = provider.get_chain_id().await?.to_string();
     let mut estimators = Vec::<Box<dyn GasPriceEstimating>>::new();
 
     for estimator_type in estimator_types {
@@ -82,19 +68,20 @@ pub async fn create_priority_estimator(
                 estimators.push(Box::new(DriverGasEstimator::new(
                     http_client.clone(),
                     url.clone(),
-                    web3.provider.clone(),
+                    provider.clone(),
                 )));
             }
             GasEstimatorType::Web3 => {
-                estimators.push(Box::new(NodeGasPriceEstimator::new(web3.provider.clone())))
+                estimators.push(Box::new(NodeGasPriceEstimator::new(provider.clone())))
             }
             GasEstimatorType::Alloy => {
                 let estimator = ConfigurableGasPriceEstimator::new(
-                    web3.provider.clone(),
+                    provider.clone(),
                     EstimatorConfig {
                         past_blocks: default_past_blocks(),
                         reward_percentile: default_reward_percentile(),
                     },
+                    current_block.clone(),
                 );
                 estimators.push(Box::new(estimator))
             }
